@@ -6,16 +6,20 @@
 #define CROSS_PLATFORM_MEMORY_SCANNER_GENERIC_SCANNER_HPP
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <format>
 #include <iostream>
 #include <print>
 #include <ranges>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 
 #if defined(_WIN32)
-    #include "windows_scanner.hpp"
+    #include "win_scanner.hpp"
 #elif defined(__linux__)
     #include "linux_scanner.hpp"
 #else
@@ -24,6 +28,8 @@
 
 template <typename T>
 class GenericScanner {
+    static constexpr size_t max_printed_matches = 100;
+
     ProcHandler<T> p;
 
     GenericScanner() {
@@ -77,6 +83,12 @@ public:
                     std::print("Enter desired value: ");
                     T data = ReadValue();
                     p.Scan(data);
+                    const auto& matches = p.Matches();
+                    if (matches.size() <= max_printed_matches)
+                        for (const auto* addr : matches)
+                            std::print("FOUND VALUE {} AT ADDRESS {}\n",
+                                       data, static_cast<const void*>(addr));
+                    std::print("Matches: {}\n", matches.size());
                     break;
                 }
                 case 1: {
@@ -107,78 +119,45 @@ public:
     }
 };
 
-enum class types {
-    char8,
-    uchar8,
-    int16,
-    uint16,
-    int32,
-    uint32,
-    int64,
-    uint64,
-    float32,
-    float64
-};
+using ScanTypes = std::tuple<char, unsigned char, int16_t, uint16_t, int32_t,
+                             uint32_t, int64_t, uint64_t, float, double>;
 
-inline std::string type_to_str(types t) {
-    switch (t) {
-        case types::char8: return "char8";
-        case types::uchar8: return "uchar8";
-        case types::int16: return "int16";
-        case types::uint16: return "uint16";
-        case types::int32: return "int32";
-        case types::uint32: return "uint32";
-        case types::int64: return "int64";
-        case types::uint64: return "uint64";
-        case types::float32: return "float32";
-        case types::float64: return "float64";
-    }
-    return "int32";
-}
+inline constexpr std::array<std::string_view, 10> type_names{
+    "char8", "uchar8", "int16", "uint16", "int32",
+    "uint32", "int64", "uint64", "float32", "float64"};
+
+static_assert(type_names.size() == std::tuple_size_v<ScanTypes>,
+              "every type in ScanTypes needs a name in type_names");
 
 class MemoryScanner {
-    types wanted_type;
+    static constexpr size_t default_type = 4;
+    static_assert(std::is_same_v<std::tuple_element_t<default_type, ScanTypes>, int32_t>);
+
+    size_t wanted_type = default_type;
+
+    template <size_t... I>
+    void RunFor(std::index_sequence<I...>) const {
+        (void)((wanted_type == I
+                && (GenericScanner<std::tuple_element_t<I, ScanTypes>>::get_scanner_instance().Run(), true))
+               || ...);
+    }
 
 public:
     MemoryScanner() {
-        std::print("Select value type:\n"
-                   " 0: char8       1: uchar8\n"
-                   " 2: int16       3: uint16\n"
-                   " 4: int32       5: uint32\n"
-                   " 6: int64       7: uint64\n"
-                   " 8: float32     9: float64\n>");
-        int t = 0;
-        std::cin >> t;
-        switch (t) {
-            case 0: wanted_type = types::char8; break;
-            case 1: wanted_type = types::uchar8; break;
-            case 2: wanted_type = types::int16; break;
-            case 3: wanted_type = types::uint16; break;
-            case 4: wanted_type = types::int32; break;
-            case 5: wanted_type = types::uint32; break;
-            case 6: wanted_type = types::int64; break;
-            case 7: wanted_type = types::uint64; break;
-            case 8: wanted_type = types::float32; break;
-            case 9: wanted_type = types::float64; break;
-            default:wanted_type = types::int32; break;
+        std::print("Select value type:\n");
+        for (size_t i = 0; i < type_names.size(); ++i) {
+            if (i % 2 == 0) std::print(" {}: {:<12}", i, type_names[i]);
+            else            std::print("{}: {}\n", i, type_names[i]);
         }
-        std::cout << type_to_str(wanted_type) << std::endl;
+        std::print(">");
+        size_t t = default_type;
+        std::cin >> t;
+        if (t < type_names.size()) wanted_type = t;
+        std::print("{}\n", type_names[wanted_type]);
     }
 
-    void RunScanner() const{
-        switch (wanted_type) {
-            case types::char8: GenericScanner<char>::get_scanner_instance().Run(); break;
-            case types::uchar8: GenericScanner<unsigned char>::get_scanner_instance().Run(); break;
-            case types::int16: GenericScanner<int16_t>::get_scanner_instance().Run(); break;
-            case types::uint16: GenericScanner<uint16_t>::get_scanner_instance().Run(); break;
-            case types::int32: GenericScanner<int32_t>::get_scanner_instance().Run(); break;
-            case types::uint32: GenericScanner<uint32_t>::get_scanner_instance().Run(); break;
-            case types::int64: GenericScanner<int64_t>::get_scanner_instance().Run(); break;
-            case types::uint64: GenericScanner<uint64_t>::get_scanner_instance().Run(); break;
-            case types::float32: GenericScanner<float>::get_scanner_instance().Run(); break;
-            case types::float64: GenericScanner<double>::get_scanner_instance().Run(); break;
-            default: GenericScanner<int32_t>::get_scanner_instance().Run(); break;
-        }
+    void RunScanner() const {
+        RunFor(std::make_index_sequence<std::tuple_size_v<ScanTypes>>{});
     }
 };
 

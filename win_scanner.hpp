@@ -2,7 +2,6 @@
 #define CROSS_PLATFORM_MEMORY_SCANNER_WINDOWS_SCANNER_HPP
 
 #include <algorithm>
-#include <cstdint>
 #include <cstring>
 #include <format>
 #include <print>
@@ -101,6 +100,9 @@ public:
             auto* min_addr = static_cast<m_byte*>(sys_info.lpMinimumApplicationAddress);
             auto* max_addr = static_cast<m_byte*>(sys_info.lpMaximumApplicationAddress);
 
+            const SIZE_T page = sys_info.dwPageSize ? sys_info.dwPageSize : 0x1000;
+            std::vector<m_byte> buffer(chunk_size + sizeof(T));
+
             MEMORY_BASIC_INFORMATION mbi{};
             m_byte* curr = min_addr;
 
@@ -118,30 +120,16 @@ public:
                 bool readable = (mbi.State == MEM_COMMIT) && writable && !guarded;
 
                 if (readable && region_size >= sizeof(T)) {
-                    const SIZE_T page = sys_info.dwPageSize ? sys_info.dwPageSize
-                                                            : 0x1000;
-
-                    std::vector<m_byte> buffer(page + sizeof(T));
-                    for (SIZE_T off = 0; off < region_size; off += page) {
-                        SIZE_T toRead = std::min<SIZE_T>(page + sizeof(T) - 1,
-                                                         region_size - off);
-                        SIZE_T bytesRead = 0;
-                        if (!ReadProcessMemory(proc, region_base + off,
-                                               buffer.data(), toRead, &bytesRead)
-                            || bytesRead < sizeof(T)) {
+                    for (SIZE_T off = 0; off < region_size; off += chunk_size) {
+                        const SIZE_T len = std::min(chunk_size, region_size - off);
+                        if (MatchRange(region_base, region_size, off, len, false,
+                                       desiredVal, buffer)) {
                             continue;
                         }
-                        for (SIZE_T i = 0;
-                             i < page && i + sizeof(T) <= bytesRead; ++i) {
-                            T data;
-                            std::memcpy(&data, buffer.data() + i, sizeof(T));
-                            if (data == desiredVal) {
-                                m_byte* found = region_base + off + i;
-                                std::print("FOUND VALUE {} AT ADDRESS {}\n",
-                                           desiredVal,
-                                           static_cast<const void*>(found));
-                                mem_list.push_back(found);
-                            }
+                        for (SIZE_T p = off; p < off + len; p += page) {
+                            MatchRange(region_base, region_size, p,
+                                       std::min(page, off + len - p), true,
+                                       desiredVal, buffer);
                         }
                     }
                 }
@@ -149,23 +137,70 @@ public:
             }
         }
         else {
-            std::vector<m_byte*> new_mem_list;
-            new_mem_list.reserve(mem_list.size());
-            for (auto* addr : mem_list) {
-                T data;
-                if (TryRead(addr, data) && data == desiredVal) {
-                    std::print("FOUND VALUE {} AT ADDRESS {}\n",
-                               desiredVal, static_cast<const void*>(addr));
-                    new_mem_list.push_back(addr);
-                }
-            }
-            mem_list = std::move(new_mem_list);
+            Refine(desiredVal);
         }
-
-        std::print("Matches: {}\n", mem_list.size());
     }
 
     [[nodiscard]] const std::vector<m_byte*>& Matches() const { return mem_list; }
+
+private:
+    static constexpr SIZE_T chunk_size = SIZE_T{1} << 20;
+    static constexpr SIZE_T gap_limit = 0x1000;
+
+    SIZE_T ReadBytes(const m_byte* addr, m_byte* out, SIZE_T len) const {
+        SIZE_T bytesRead = 0;
+        return ReadProcessMemory(proc, addr, out, len, &bytesRead) ? bytesRead : 0;
+    }
+
+    bool MatchRange(m_byte* region_base, SIZE_T region_size, SIZE_T off, SIZE_T len,
+                    bool allow_partial, const T& desiredVal, std::vector<m_byte>& buffer) {
+        const SIZE_T toRead = std::min<SIZE_T>(len + sizeof(T) - 1, region_size - off);
+        const SIZE_T got = ReadBytes(region_base + off, buffer.data(), toRead);
+        if (got < toRead && !allow_partial) {
+            return false;
+        }
+        for (SIZE_T i = 0; i < len && i + sizeof(T) <= got; ++i) {
+            T data;
+            std::memcpy(&data, buffer.data() + i, sizeof(T));
+            if (data == desiredVal) {
+                mem_list.push_back(region_base + off + i);
+            }
+        }
+        return true;
+    }
+
+    void Refine(const T& desiredVal) {
+        std::vector<m_byte> buffer(chunk_size + sizeof(T));
+        size_t kept = 0;
+        for (size_t first = 0; first < mem_list.size();) {
+            m_byte* span_start = mem_list[first];
+            size_t last = first;
+            while (last + 1 < mem_list.size()
+                   && mem_list[last + 1] > mem_list[last]
+                   && static_cast<SIZE_T>(mem_list[last + 1] - mem_list[last]) <= gap_limit
+                   && static_cast<SIZE_T>(mem_list[last + 1] - span_start) + sizeof(T) <= chunk_size) {
+                ++last;
+            }
+            const SIZE_T span = static_cast<SIZE_T>(mem_list[last] - span_start) + sizeof(T);
+            const SIZE_T got = ReadBytes(span_start, buffer.data(), span);
+
+            for (size_t k = first; k <= last; ++k) {
+                const SIZE_T rel = static_cast<SIZE_T>(mem_list[k] - span_start);
+                T data;
+                bool ok = true;
+                if (rel + sizeof(T) <= got) {
+                    std::memcpy(&data, buffer.data() + rel, sizeof(T));
+                } else {
+                    ok = TryRead(mem_list[k], data);
+                }
+                if (ok && data == desiredVal) {
+                    mem_list[kept++] = mem_list[k];
+                }
+            }
+            first = last + 1;
+        }
+        mem_list.resize(kept);
+    }
 };
 
 class ProcessLister {
